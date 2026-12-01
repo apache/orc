@@ -29,6 +29,7 @@
 #include "io/Cache.hh"
 #include "sargs/SargsApplier.hh"
 
+#include <optional>
 #include <unordered_set>
 
 namespace orc {
@@ -171,6 +172,11 @@ namespace orc {
     proto::StripeInformation currentStripeInfo_;
     proto::StripeFooter currentStripeFooter_;
     std::unique_ptr<ColumnReader> reader_;
+    struct PrefetchedStripe {
+      uint64_t firstCandidate;
+      uint64_t selected;
+    };
+    std::optional<PrefetchedStripe> prefetchedStripe_;
     // stripe indices that whose entire I/O ranges have been fully cached.
     std::unordered_set<uint64_t> fullyCachedStripes_;
 
@@ -178,6 +184,7 @@ namespace orc {
     bool useTightNumericVector_;
     bool throwOnSchemaEvolutionOverflow_;
     // internal methods
+    void prepareNextStripe();
     void startNextStripe();
     inline void markEndOfFile();
 
@@ -217,7 +224,7 @@ namespace orc {
 
     // whether the current stripe is initialized
     inline bool isCurrentStripeInited() const {
-      return currentStripe_ == processingStripe_;
+      return reader_ && currentStripe_ == processingStripe_;
     }
 
     /**
@@ -247,6 +254,8 @@ namespace orc {
     const Type& getSelectedType() const override;
 
     std::unique_ptr<ColumnVectorBatch> createRowBatch(uint64_t size) const override;
+
+    void tryPrefetchIO();
 
     bool next(ColumnVectorBatch& data) override;
 

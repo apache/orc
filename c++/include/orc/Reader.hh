@@ -754,6 +754,15 @@ namespace orc {
     virtual std::unique_ptr<ColumnVectorBatch> createRowBatch(uint64_t size) const = 0;
 
     /**
+     * Submit data reads for the next selected stripe at a stripe boundary.
+     * Call before the first next() or after consuming the previous batch.
+     * Has no effect within an initialized stripe, after EOF, when prefetching
+     * is disabled, or when the current stripe has already been prepared.
+     * Preparing a stripe can read metadata synchronously.
+     */
+    void tryPrefetchIO();
+
+    /**
      * Read the next row batch from the current position.
      * Caller must look at numElements in the row batch to determine how
      * many rows were read.

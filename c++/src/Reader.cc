@@ -1232,16 +1232,16 @@ namespace orc {
     }
   }
 
-  void RowReaderImpl::startNextStripe() {
+  void RowReaderImpl::prepareNextStripe() {
     reader_.reset();  // ColumnReaders use lots of memory; free old memory first
     rowIndexes_.clear();
     bloomFilterIndex_.clear();
     sharedDictionaries_.clear();  // Clear dictionaries from previous stripe
 
     // evaluate file statistics if it exists
-    if (sargsApplier_ &&
-        !sargsApplier_->evaluateFileStatistics(*footer_, numRowGroupsInStripeRange_)) {
-      // skip the entire file
+    if (currentStripe_ >= lastStripe_ ||
+        (sargsApplier_ &&
+         !sargsApplier_->evaluateFileStatistics(*footer_, numRowGroupsInStripeRange_))) {
       markEndOfFile();
       return;
     }
@@ -1360,7 +1360,51 @@ namespace orc {
           }
         }
       }
+    } else {
+      markEndOfFile();
+    }
+  }
 
+  void RowReaderImpl::tryPrefetchIO() {
+    if (!enableAsyncPrefetch_ || prefetchedStripe_ || isCurrentStripeInited() ||
+        currentStripe_ >= lastStripe_) {
+      return;
+    }
+
+    const auto firstCandidate = currentStripe_;
+    const auto previousRow = previousRow_;
+    prepareNextStripe();
+    prefetchedStripe_ = PrefetchedStripe{firstCandidate, currentStripe_};
+    previousRow_ = previousRow;
+  }
+
+  void RowReaderImpl::startNextStripe() {
+    bool reusePrefetchedStripe = prefetchedStripe_ &&
+                                 currentStripe_ >= prefetchedStripe_->firstCandidate &&
+                                 currentStripe_ <= prefetchedStripe_->selected;
+    if (reusePrefetchedStripe) {
+      // Predicate pushdown already rejected the earlier candidates in this range.
+      if (currentStripe_ < prefetchedStripe_->selected) {
+        currentStripe_ = prefetchedStripe_->selected;
+        currentRowInStripe_ = 0;
+      }
+      if (currentStripe_ < lastStripe_ && sargsApplier_ &&
+          !sargsApplier_->hasSelectedFrom(currentRowInStripe_)) {
+        // A seek can start past the last selected row group in the prefetched stripe.
+        ++currentStripe_;
+        currentRowInStripe_ = 0;
+        reusePrefetchedStripe = false;
+      }
+    }
+    prefetchedStripe_.reset();
+    if (!reusePrefetchedStripe) {
+      prepareNextStripe();
+    } else if (currentStripe_ < lastStripe_) {
+      // An intervening seek to EOF may have cleared the row count.
+      rowsInCurrentStripe_ = currentStripeInfo_.number_of_rows();
+    }
+
+    if (currentStripe_ < lastStripe_) {
       // get writer timezone info from stripe footer to help understand timestamp values.
       const Timezone& writerTimezone =
           currentStripeFooter_.has_writer_timezone()
@@ -1396,7 +1440,7 @@ namespace orc {
       markEndOfFile();
       return false;
     }
-    if (currentRowInStripe_ == 0) {
+    if (!isCurrentStripeInited()) {
       startNextStripe();
     }
     uint64_t rowsToRead =
@@ -1859,6 +1903,13 @@ namespace orc {
 
   RowReader::~RowReader() {
     // PASS
+  }
+
+  void RowReader::tryPrefetchIO() {
+    // Keep the RowReader vtable unchanged.
+    if (auto* impl = dynamic_cast<RowReaderImpl*>(this)) {
+      impl->tryPrefetchIO();
+    }
   }
 
   Reader::~Reader() {
