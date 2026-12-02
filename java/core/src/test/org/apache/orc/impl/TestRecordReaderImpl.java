@@ -1971,6 +1971,59 @@ public class TestRecordReaderImpl implements TestConf {
   Path workDir = new Path(System.getProperty("test.tmp.dir",
       "target" + File.separator + "test" + File.separator + "tmp"));
 
+  @Test
+  public void testIsNullOnFieldUnderNullStruct() throws Exception {
+    Configuration conf = new Configuration();
+    Path path = new Path(workDir, "isNullUnderNullStruct.orc");
+    TypeDescription schema = TypeDescription.fromString("struct<id:int,a:struct<b:struct<c:int>>>");
+    int stride = 1000;
+    try (Writer writer = OrcFile.createWriter(path,
+        OrcFile.writerOptions(conf).setSchema(schema).rowIndexStride(stride).overwrite(true))) {
+      for (int group = 0; group < 5; ++group) {
+        VectorizedRowBatch batch = schema.createRowBatch(stride);
+        LongColumnVector id = (LongColumnVector) batch.cols[0];
+        StructColumnVector a = (StructColumnVector) batch.cols[1];
+        StructColumnVector b = (StructColumnVector) a.fields[0];
+        LongColumnVector c = (LongColumnVector) b.fields[0];
+        for (int row = 0; row < stride; ++row) {
+          id.vector[row] = (long) group * stride + row;
+          c.vector[row] = 5;
+        }
+        // Groups 0 and 4 have no nulls; the others have one null at a different depth.
+        if (group == 1) {
+          a.noNulls = false;
+          a.isNull[0] = true;
+        } else if (group == 2) {
+          b.noNulls = false;
+          b.isNull[0] = true;
+        } else if (group == 3) {
+          c.noNulls = false;
+          c.isNull[0] = true;
+        }
+        batch.size = stride;
+        writer.addRowBatch(batch);
+      }
+    }
+
+    Reader reader = OrcFile.createReader(path, OrcFile.readerOptions(conf));
+    SearchArgument sarg = SearchArgumentFactory.newBuilder()
+        .isNull("a.b.c", PredicateLeaf.Type.LONG)
+        .build();
+    VectorizedRowBatch batch = reader.getSchema().createRowBatch();
+    long rowCount = 0;
+    try (RecordReader rows = reader.rows(reader.options().searchArgument(sarg, null))) {
+      while (rows.nextBatch(batch)) {
+        LongColumnVector id = (LongColumnVector) batch.cols[0];
+        for (int row = 0; row < batch.size; ++row) {
+          assertEquals(stride + rowCount, id.vector[row]);
+          ++rowCount;
+        }
+      }
+    }
+    // Keep exactly the three groups with nulls, including those at either ancestor depth.
+    assertEquals(3L * stride, rowCount);
+  }
+
   private void closeMockedRecordReader(DataReader mockedDataReader) throws IOException {
     Path path = new Path(workDir, "empty.orc");
     FileSystem.get(conf).delete(path, true);

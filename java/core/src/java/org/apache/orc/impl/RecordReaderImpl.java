@@ -1115,6 +1115,8 @@ public class RecordReaderImpl implements RecordReader {
     private final SearchArgument sarg;
     private final List<PredicateLeaf> sargLeaves;
     private final int[] filterColumns;
+    // File column ids of struct ancestors, or null for a non-struct path.
+    private final int[][] leafAncestors;
     private final long rowIndexStride;
     // same as the above array, but indices are set to true
     private final SchemaEvolution evolution;
@@ -1149,10 +1151,56 @@ public class RecordReaderImpl implements RecordReader {
       this.convertToProlepticGregorian = convertToProlepticGregorian;
       filterColumns = mapSargColumnsToOrcInternalColIdx(sargLeaves,
                                                         evolution);
+      leafAncestors = new int[filterColumns.length][];
+      for (int i = 0; i < filterColumns.length; ++i) {
+        if (sargLeaves.get(i).getOperator() == PredicateLeaf.Operator.IS_NULL) {
+          leafAncestors[i] = evolution == null || filterColumns[i] <= 0 ? new int[0] :
+              findStructAncestors(evolution.getFileSchema().findSubtype(filterColumns[i]));
+        }
+      }
       this.rowIndexStride = rowIndexStride;
       this.evolution = evolution;
       exceptionCount = new long[sargLeaves.size()];
       this.useUTCTimestamp = useUTCTimestamp;
+    }
+
+    private static int[] findStructAncestors(TypeDescription type) {
+      List<Integer> ancestors = new ArrayList<>();
+      for (TypeDescription parent = type.getParent(); parent != null;
+           parent = parent.getParent()) {
+        if (parent.getCategory() != TypeDescription.Category.STRUCT) {
+          // Collection and union child statistics are not row-aligned.
+          return null;
+        }
+        if (parent.getParent() != null) {
+          // The root struct is never null.
+          ancestors.add(parent.getId());
+        }
+      }
+      return ancestors.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private static boolean ancestorsHaveNoNulls(int[] ancestors,
+                                                OrcProto.RowIndex[] indexes,
+                                                int rowGroup) {
+      if (ancestors == null) {
+        return false;
+      }
+      for (int column : ancestors) {
+        OrcProto.RowIndex index = indexes[column];
+        if (index == null || rowGroup >= index.getEntryCount()) {
+          return false;
+        }
+        OrcProto.RowIndexEntry entry = index.getEntry(rowGroup);
+        if (!entry.hasStatistics()) {
+          return false;
+        }
+        OrcProto.ColumnStatistics stats = entry.getStatistics();
+        if (!stats.hasHasNull() || stats.getHasNull()) {
+          return false;
+        }
+      }
+      return true;
     }
 
     public void setRowIndexCols(boolean[] rowIndexCols) {
@@ -1192,6 +1240,10 @@ public class RecordReaderImpl implements RecordReader {
           int columnIx = filterColumns[pred];
           if (columnIx == -1) {
             // the column is a virtual column
+            leafValues[pred] = TruthValue.YES_NO_NULL;
+          } else if (sargLeaves.get(pred).getOperator() == PredicateLeaf.Operator.IS_NULL &&
+              !ancestorsHaveNoNulls(leafAncestors[pred], indexes, rowGroup)) {
+            // Leaf statistics omit rows where an ancestor struct is null.
             leafValues[pred] = TruthValue.YES_NO_NULL;
           } else if (exceptionAnswer[pred] != null) {
             leafValues[pred] = exceptionAnswer[pred];
