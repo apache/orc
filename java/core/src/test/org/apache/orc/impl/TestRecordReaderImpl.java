@@ -1975,37 +1975,53 @@ public class TestRecordReaderImpl implements TestConf {
   public void testIsNullOnFieldUnderNullStruct() throws Exception {
     Configuration conf = new Configuration();
     Path path = new Path(workDir, "isNullUnderNullStruct.orc");
-    TypeDescription schema = TypeDescription.fromString("struct<id:int,s:struct<x:int>>");
+    TypeDescription schema = TypeDescription.fromString("struct<id:int,a:struct<b:struct<c:int>>>");
+    int stride = 1000;
     try (Writer writer = OrcFile.createWriter(path,
-        OrcFile.writerOptions(conf).setSchema(schema).overwrite(true))) {
-      VectorizedRowBatch batch = schema.createRowBatch();
-      LongColumnVector id = (LongColumnVector) batch.cols[0];
-      StructColumnVector s = (StructColumnVector) batch.cols[1];
-      LongColumnVector x = (LongColumnVector) s.fields[0];
-      id.vector[0] = 1;
-      s.noNulls = false;
-      s.isNull[0] = true;
-      x.noNulls = false;
-      x.isNull[0] = true;
-      id.vector[1] = 2;
-      x.vector[1] = 5;
-      batch.size = 2;
-      writer.addRowBatch(batch);
+        OrcFile.writerOptions(conf).setSchema(schema).rowIndexStride(stride).overwrite(true))) {
+      for (int group = 0; group < 5; ++group) {
+        VectorizedRowBatch batch = schema.createRowBatch(stride);
+        LongColumnVector id = (LongColumnVector) batch.cols[0];
+        StructColumnVector a = (StructColumnVector) batch.cols[1];
+        StructColumnVector b = (StructColumnVector) a.fields[0];
+        LongColumnVector c = (LongColumnVector) b.fields[0];
+        for (int row = 0; row < stride; ++row) {
+          id.vector[row] = (long) group * stride + row;
+          c.vector[row] = 5;
+        }
+        // Groups 0 and 4 have no nulls; the others have one null at a different depth.
+        if (group == 1) {
+          a.noNulls = false;
+          a.isNull[0] = true;
+        } else if (group == 2) {
+          b.noNulls = false;
+          b.isNull[0] = true;
+        } else if (group == 3) {
+          c.noNulls = false;
+          c.isNull[0] = true;
+        }
+        batch.size = stride;
+        writer.addRowBatch(batch);
+      }
     }
 
     Reader reader = OrcFile.createReader(path, OrcFile.readerOptions(conf));
     SearchArgument sarg = SearchArgumentFactory.newBuilder()
-        .isNull("s.x", PredicateLeaf.Type.LONG)
+        .isNull("a.b.c", PredicateLeaf.Type.LONG)
         .build();
     VectorizedRowBatch batch = reader.getSchema().createRowBatch();
     long rowCount = 0;
     try (RecordReader rows = reader.rows(reader.options().searchArgument(sarg, null))) {
       while (rows.nextBatch(batch)) {
-        rowCount += batch.size;
+        LongColumnVector id = (LongColumnVector) batch.cols[0];
+        for (int row = 0; row < batch.size; ++row) {
+          assertEquals(stride + rowCount, id.vector[row]);
+          ++rowCount;
+        }
       }
     }
-    // s is null in the first row, so s.x IS NULL matches it and the row group must be read
-    assertEquals(2, rowCount);
+    // Keep exactly the three groups with nulls, including those at either ancestor depth.
+    assertEquals(3L * stride, rowCount);
   }
 
   private void closeMockedRecordReader(DataReader mockedDataReader) throws IOException {
