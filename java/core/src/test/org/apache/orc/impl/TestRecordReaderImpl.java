@@ -800,13 +800,16 @@ public class TestRecordReaderImpl implements TestConf {
 
     PredicateLeaf atMostBmp = createPredicateLeaf(PredicateLeaf.Operator.LESS_THAN_EQUALS,
         PredicateLeaf.Type.STRING, "x", bmp, null);
-    assertEquals(TruthValue.NO,
-        evaluateInteger(createStringStats(supplementary, supplementary, false), atMostBmp));
+    TypeDescription type = TypeDescription.createString();
+    assertEquals(TruthValue.NO, RecordReaderImpl.evaluatePredicateProto(
+        createStringStats(supplementary, supplementary, false), atMostBmp, null,
+        null, null, OrcFile.WriterVersion.ORC_135, type));
 
     PredicateLeaf equalToSupplementary = createPredicateLeaf(PredicateLeaf.Operator.EQUALS,
         PredicateLeaf.Type.STRING, "x", supplementary, null);
-    assertEquals(TruthValue.YES_NO,
-        evaluateInteger(createStringStats(bmp, supplementary, false), equalToSupplementary));
+    assertEquals(TruthValue.YES_NO, RecordReaderImpl.evaluatePredicateProto(
+        createStringStats(bmp, supplementary, false), equalToSupplementary, null,
+        null, null, OrcFile.WriterVersion.ORC_135, type));
   }
 
   @Test
