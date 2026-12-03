@@ -452,6 +452,8 @@ public class RecordReaderImpl implements RecordReader {
   static class ValueRange<T extends Comparable> {
     final Comparable lower;
     final Comparable upper;
+    private final Text lowerUtf8;
+    private final Text upperUtf8;
     final boolean onlyLowerBound;
     final boolean onlyUpperBound;
     final boolean hasNulls;
@@ -468,6 +470,8 @@ public class RecordReaderImpl implements RecordReader {
       PredicateLeaf.Type type = predicate.getType();
       this.lower = getBaseObjectForComparison(type, lower);
       this.upper = getBaseObjectForComparison(type, upper);
+      this.lowerUtf8 = this.lower instanceof String value ? new Text(value) : null;
+      this.upperUtf8 = this.upper instanceof String value ? new Text(value) : null;
       this.hasNulls = hasNulls;
       this.onlyLowerBound = onlyLowerBound;
       this.onlyUpperBound = onlyUpperBound;
@@ -527,13 +531,15 @@ public class RecordReaderImpl implements RecordReader {
      * @return the location of the point
      */
     Location compare(Comparable point) {
-      int minCompare = point.compareTo(lower);
+      // String statistics are written in UTF-8 byte order, not UTF-16 code unit order.
+      Text utf8 = point instanceof String value ? new Text(value) : null;
+      int minCompare = utf8 == null ? point.compareTo(lower) : utf8.compareTo(lowerUtf8);
       if (minCompare < 0) {
         return Location.BEFORE;
       } else if (minCompare == 0) {
         return onlyLowerBound ? Location.BEFORE : Location.MIN;
       }
-      int maxCompare = point.compareTo(upper);
+      int maxCompare = utf8 == null ? point.compareTo(upper) : utf8.compareTo(upperUtf8);
       if (maxCompare > 0) {
         return Location.AFTER;
       } else if (maxCompare == 0) {
