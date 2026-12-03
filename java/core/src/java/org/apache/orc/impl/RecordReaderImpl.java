@@ -527,19 +527,43 @@ public class RecordReaderImpl implements RecordReader {
      * @return the location of the point
      */
     Location compare(Comparable point) {
-      int minCompare = point.compareTo(lower);
+      int minCompare = compareKeys(point, lower);
       if (minCompare < 0) {
         return Location.BEFORE;
       } else if (minCompare == 0) {
         return onlyLowerBound ? Location.BEFORE : Location.MIN;
       }
-      int maxCompare = point.compareTo(upper);
+      int maxCompare = compareKeys(point, upper);
       if (maxCompare > 0) {
         return Location.AFTER;
       } else if (maxCompare == 0) {
         return onlyUpperBound ? Location.AFTER : Location.MAX;
       }
       return Location.MIDDLE;
+    }
+
+    private static int compareKeys(Comparable point, Comparable bound) {
+      if (!(point instanceof String left) || !(bound instanceof String right)) {
+        return point.compareTo(bound);
+      }
+      // UTF-8 byte order agrees with Unicode code point order for well-formed strings.
+      int limit = Math.min(left.length(), right.length());
+      for (int i = 0; i < limit; ) {
+        int leftCodePoint = left.codePointAt(i);
+        int rightCodePoint = right.codePointAt(i);
+        if (leftCodePoint != rightCodePoint) {
+          if (isUnpairedSurrogate(leftCodePoint) || isUnpairedSurrogate(rightCodePoint)) {
+            return new Text(left).compareTo(new Text(right));
+          }
+          return Integer.compare(leftCodePoint, rightCodePoint);
+        }
+        i += Character.charCount(leftCodePoint);
+      }
+      return Integer.compare(left.length(), right.length());
+    }
+
+    private static boolean isUnpairedSurrogate(int codePoint) {
+      return codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE;
     }
 
     /**

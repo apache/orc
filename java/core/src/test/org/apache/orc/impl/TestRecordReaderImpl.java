@@ -794,6 +794,25 @@ public class TestRecordReaderImpl implements TestConf {
   }
 
   @Test
+  public void testStringStatisticsUseUtf8Order() {
+    String bmp = "\uE100";
+    String supplementary = new String(Character.toChars(0x10437));
+
+    PredicateLeaf atMostBmp = createPredicateLeaf(PredicateLeaf.Operator.LESS_THAN_EQUALS,
+        PredicateLeaf.Type.STRING, "x", bmp, null);
+    TypeDescription type = TypeDescription.createString();
+    assertEquals(TruthValue.NO, RecordReaderImpl.evaluatePredicateProto(
+        createStringStats(supplementary, supplementary, false), atMostBmp, null,
+        null, null, OrcFile.WriterVersion.ORC_135, type));
+
+    PredicateLeaf equalToSupplementary = createPredicateLeaf(PredicateLeaf.Operator.EQUALS,
+        PredicateLeaf.Type.STRING, "x", supplementary, null);
+    assertEquals(TruthValue.YES_NO, RecordReaderImpl.evaluatePredicateProto(
+        createStringStats(bmp, supplementary, false), equalToSupplementary, null,
+        null, null, OrcFile.WriterVersion.ORC_135, type));
+  }
+
+  @Test
   public void testPredEvalWithDateStats() throws Exception {
     PredicateLeaf pred = createPredicateLeaf(
         PredicateLeaf.Operator.NULL_SAFE_EQUALS, PredicateLeaf.Type.LONG, "x", 15L, null);
