@@ -74,7 +74,8 @@ namespace orc {
     }
 
     // maximum offset in buffers to which it's safe to write long-at-a-time
-    char* const fastOutputLimit = outputLimit - SIZE_OF_LONG;
+    char* const fastOutputLimit =
+        outputLimit - outputAddress >= SIZE_OF_LONG ? outputLimit - SIZE_OF_LONG : nullptr;
 
     // LZO can concat two blocks together so, decode until the input data is
     // consumed
@@ -95,9 +96,6 @@ namespace orc {
           throw MalformedInputException(input - inputAddress);
         }
         uint32_t command = *(input++) & 0xFF;
-        if (command == 0x11) {
-          break;
-        }
 
         // Commands are described using a bit pattern notation:
         // 0: bit is not set
@@ -135,49 +133,21 @@ namespace orc {
               literalLength += nextByte;
             }
             literalLength += 3;
-          } else if (lastLiteralLength <= 3) {
-            // 0b0000_PPLL 0bPPPP_PPPP
-
-            // copy length: fixed
-            //   3
-            matchLength = 3;
-
-            // copy offset :: 12 bits :: valid range [2048..3071]
-            //   [0..1] from command [2..3]
-            //   [2..9] from trailer [0..7]
-            //   [10] unset
-            //   [11] set
-            if (input >= inputLimit) {
-              throw MalformedInputException(input - inputAddress);
-            }
-            matchOffset = (command & 0xc) >> 2;
-            matchOffset |= (*(input++) & 0xFF) << 2;
-            matchOffset |= 0x800;
-
-            // literal length :: 2 bits :: valid range [0..3]
-            //   [0..1] from command [0..1]
-            literalLength = (command & 0x3);
           } else {
             // 0b0000_PPLL 0bPPPP_PPPP
-
-            // copy length :: fixed
-            //   2
-            matchLength = 2;
-
-            // copy offset :: 10 bits :: valid range [0..1023]
-            //   [0..1] from command [2..3]
-            //   [2..9] from trailer [0..7]
             if (input >= inputLimit) {
               throw MalformedInputException(input - inputAddress);
             }
-            matchOffset = (command & 0xc) >> 2;
-            matchOffset |= (*(input++) & 0xFF) << 2;
-
-            // literal length :: 2 bits :: valid range [0..3]
-            //   [0..1] from command [0..1]
-            literalLength = (command & 0x3);
+            matchOffset = ((*(input++) & 0xFF) << 2) + ((command >> 2) & 3);
+            if (lastLiteralLength <= 3) {
+              matchLength = 2;
+            } else {
+              matchLength = 3;
+              matchOffset += 0x800;
+            }
+            literalLength = command & 3;
           }
-        } else if (firstCommand) {
+        } else if (firstCommand && command != 0x11) {
           // first command has special handling when high nibble is set
           matchLength = 0;
           matchOffset = 0;
@@ -200,13 +170,22 @@ namespace orc {
           matchLength += 2;
 
           // read trailer
-          if (input + SIZE_OF_SHORT > inputLimit) {
+          if (inputLimit - input < SIZE_OF_SHORT) {
             throw MalformedInputException(input - inputAddress);
           }
           uint32_t trailer = readLittleEndianShort(input);
           input += SIZE_OF_SHORT;
 
-          // copy offset :: 16 bits :: valid range [32767..49151]
+          if (command == 0x11) {
+            if (trailer == 0) {
+              break;
+            }
+            if ((trailer >> 2) == 0 || firstCommand) {
+              throw MalformedInputException(input - inputAddress);
+            }
+          }
+
+          // copy offset :: 16 bits :: valid range [16384..49151]
           //   [0..13] from trailer [2..15]
           //   [14] if command bit [3] unset
           //   [15] if command bit [3] set
@@ -239,7 +218,7 @@ namespace orc {
           matchLength += 2;
 
           // read trailer
-          if (input + SIZE_OF_SHORT > inputLimit) {
+          if (inputLimit - input < SIZE_OF_SHORT) {
             throw MalformedInputException(input - inputAddress);
           }
           int32_t trailer = static_cast<int32_t>(readLittleEndianShort(input));
@@ -284,13 +263,13 @@ namespace orc {
           // lzo encodes match offset minus one
           matchOffset++;
 
-          char* matchAddress = output - matchOffset;
-          if (matchAddress < outputAddress || output + matchLength > outputLimit) {
+          if (matchOffset > output - outputAddress || matchLength > outputLimit - output) {
             throw MalformedInputException(input - inputAddress);
           }
+          char* matchAddress = output - matchOffset;
           char* matchOutputLimit = output + matchLength;
 
-          if (output > fastOutputLimit) {
+          if (fastOutputLimit == nullptr || output > fastOutputLimit) {
             // slow match copy
             while (output < matchOutputLimit) {
               *(output++) = *(matchAddress++);
@@ -319,10 +298,6 @@ namespace orc {
             }
 
             if (matchOutputLimit >= fastOutputLimit) {
-              if (matchOutputLimit > outputLimit) {
-                throw MalformedInputException(input - inputAddress);
-              }
-
               while (output < fastOutputLimit) {
                 memcpy(output, matchAddress, SIZE_OF_LONG);
                 matchAddress += SIZE_OF_LONG;
@@ -344,39 +319,34 @@ namespace orc {
         }
 
         // copy literal
-        char* literalOutputLimit = output + literalLength;
-        if (literalOutputLimit > fastOutputLimit ||
-            input + literalLength > inputLimit - SIZE_OF_LONG) {
-          if (literalOutputLimit > outputLimit || input + literalLength > inputLimit) {
-            throw MalformedInputException(input - inputAddress);
+        if (literalLength != 0) {
+          // The padding check also validates the literal range before forming pointers.
+          const uint64_t paddedLiteralLength = static_cast<uint64_t>(literalLength) + SIZE_OF_LONG;
+          if (paddedLiteralLength <= static_cast<uint64_t>(inputLimit - input) &&
+              paddedLiteralLength <= static_cast<uint64_t>(outputLimit - output)) {
+            char* literalOutputLimit = output + literalLength;
+            // fast copy. We may over-copy but there's enough room in input
+            // and output to not overrun them
+            do {
+              memcpy(output, input, SIZE_OF_LONG);
+              input += SIZE_OF_LONG;
+              output += SIZE_OF_LONG;
+            } while (output < literalOutputLimit);
+            // adjust index if we over-copied
+            input -= (output - literalOutputLimit);
+            output = literalOutputLimit;
+          } else {
+            if (literalLength > inputLimit - input || literalLength > outputLimit - output) {
+              throw MalformedInputException(input - inputAddress);
+            }
+            // slow, precise copy
+            memcpy(output, input, literalLength);
+            input += literalLength;
+            output += literalLength;
           }
-
-          // slow, precise copy
-          memcpy(output, input, literalLength);
-          input += literalLength;
-          output += literalLength;
-        } else {
-          // fast copy. We may over-copy but there's enough room in input
-          // and output to not overrun them
-          do {
-            memcpy(output, input, SIZE_OF_LONG);
-            input += SIZE_OF_LONG;
-            output += SIZE_OF_LONG;
-          } while (output < literalOutputLimit);
-          // adjust index if we over-copied
-          input -= (output - literalOutputLimit);
-          output = literalOutputLimit;
         }
         lastLiteralLength = literalLength;
       }
-
-      if (input + SIZE_OF_SHORT > inputLimit) {
-        throw MalformedInputException(input - inputAddress);
-      }
-      if (input[0] != 0 || input[1] != 0) {
-        throw MalformedInputException(input - inputAddress);
-      }
-      input += SIZE_OF_SHORT;
     }
 
     return static_cast<uint64_t>(output - outputAddress);

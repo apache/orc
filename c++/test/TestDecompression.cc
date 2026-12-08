@@ -17,6 +17,7 @@
  */
 
 #include "Compression.hh"
+#include "LzoDecompressor.hh"
 #include "OrcTest.hh"
 #include "orc/Exceptions.hh"
 #include "wrap/gtest-wrapper.h"
@@ -328,7 +329,122 @@ namespace orc {
     }
   }
 
+  static std::vector<unsigned char> frameLzoBlock(const std::vector<unsigned char>& payload) {
+    const size_t header = payload.size() << 1;
+    std::vector<unsigned char> bytes = {static_cast<unsigned char>(header),
+                                        static_cast<unsigned char>(header >> 8),
+                                        static_cast<unsigned char>(header >> 16)};
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    return bytes;
+  }
+
+  static std::string lzoHistory(size_t length) {
+    std::string history(length, '\0');
+    for (size_t i = 0; i < length; ++i) {
+      history[i] = static_cast<char>(i % 251);
+    }
+    return history;
+  }
+
+  static std::vector<unsigned char> lzoInitialLiterals(const std::string& history) {
+    // Extended literal length for runs of at least 19 bytes.
+    const size_t extension = history.size() - 19;
+    std::vector<unsigned char> payload(1 + extension / 255, 0);
+    payload.push_back(static_cast<unsigned char>(1 + extension % 255));
+    payload.insert(payload.end(), history.begin(), history.end());
+    return payload;
+  }
+
+  static void expectLzoBlock(const std::vector<unsigned char>& payload, const std::string& expected,
+                             size_t inputBlockSize = 0) {
+    const auto bytes = frameLzoBlock(payload);
+    auto stream = createDecompressor(
+        CompressionKind_LZO,
+        std::make_unique<SeekableArrayInputStream>(bytes.data(), bytes.size(), inputBlockSize),
+        128 * 1024, *getDefaultPool(), getDefaultReaderMetrics());
+    const void* data = nullptr;
+    int length = 0;
+    ASSERT_TRUE(stream->Next(&data, &length));
+    ASSERT_EQ(expected.size(), static_cast<size_t>(length));
+    EXPECT_EQ(expected, std::string(static_cast<const char*>(data), expected.size()));
+    EXPECT_FALSE(stream->Next(&data, &length));
+  }
+
+  TEST_F(TestDecompression, testLzoTwoByteShortMatch) {
+    const std::vector<unsigned char> shortPayload = {0x14, 'a', 'b',  'c',  0x02, 0x00,
+                                                     'X',  'Y', 0x11, 0x00, 0x00};
+    expectLzoBlock(shortPayload, "abcccXY");
+
+    const std::string payload(shortPayload.begin(), shortPayload.end());
+    char output[7]{};
+    ASSERT_EQ(7u, lzoDecompress(payload.data(), payload.data() + payload.size(), output,
+                                output + sizeof(output)));
+    EXPECT_EQ("abcccXY", std::string(output, sizeof(output)));
+
+    const auto history = lzoHistory(1020);
+    auto farPayload = lzoInitialLiterals(history);
+    farPayload.insert(farPayload.end(), {0x41, 0x00, 'X', 0x0d, 0xff, 'Y', 0x11, 0x00, 0x00});
+    expectLzoBlock(farPayload,
+                   history + std::string(3, history.back()) + "X" + history.substr(0, 2) + "Y");
+  }
+
+  TEST_F(TestDecompression, testLzoThreeByteShortMatch) {
+    for (size_t distance : {2049, 3072}) {
+      SCOPED_TRACE(distance);
+      const auto history = lzoHistory(distance);
+      auto payload = lzoInitialLiterals(history);
+      if (distance == 2049) {
+        payload.insert(payload.end(), {0x01, 0x00});
+      } else {
+        payload.insert(payload.end(), {0x0d, 0xff});
+      }
+      payload.insert(payload.end(), {'X', 0x11, 0x00, 0x00});
+      expectLzoBlock(payload, history + history.substr(0, 3) + "X");
+    }
+  }
+
+  static std::vector<unsigned char> lzoM4WithLiterals(const std::string& history) {
+    auto payload = lzoInitialLiterals(history);
+    payload.insert(payload.end(), {0x11, 0x06, 0x00, 'X', 'Y', 0x00, 0x00, 0x01, 'a', 'b', 'c', 'd',
+                                   0x11, 0x00, 0x00});
+    return payload;
+  }
+
+  TEST_F(TestDecompression, testLzoM4Opcode11Match) {
+    const auto nearHistory = lzoHistory(16385);
+    {
+      SCOPED_TRACE("distance 16385 with trailing literals");
+      EXPECT_NO_THROW(expectLzoBlock(lzoM4WithLiterals(nearHistory),
+                                     nearHistory + nearHistory.substr(0, 3) + "XYYYabcd"));
+    }
+
+    const auto farHistory = lzoHistory(32767);
+    auto payload = lzoInitialLiterals(farHistory);
+    payload.insert(payload.end(), {0x11, 0xfc, 0xff, 0x11, 0x00, 0x00});
+    SCOPED_TRACE("distance 32767");
+    EXPECT_NO_THROW(expectLzoBlock(payload, farHistory + farHistory.substr(0, 3)));
+  }
+
+  TEST_F(TestDecompression, testLzoEmptySubstream) {
+    expectLzoBlock({0x11, 0x00, 0x00}, "");
+  }
+
+  TEST_F(TestDecompression, testLzoConcatenatedSubstreams) {
+    expectLzoBlock({0x14, 'a', 'b', 'c', 0x02, 0x00, 'X',  'Y',  0x11, 0x00, 0x00,
+                    0x01, 'd', 'e', 'f', 'g',  0x11, 0x00, 0x00, 0x11, 0x00, 0x00},
+                   "abcccXYdefg");
+  }
+
+  TEST_F(TestDecompression, testLzoSplitOpcode11Trailer) {
+    const auto history = lzoHistory(16385);
+    expectLzoBlock(lzoM4WithLiterals(history), history + history.substr(0, 3) + "XYYYabcd", 1);
+  }
+
   TEST_F(TestDecompression, testLzoEmpty) {
+    char inputByte = 0;
+    char outputByte = 0;
+    EXPECT_EQ(0u, lzoDecompress(&inputByte, &inputByte, &outputByte, &outputByte + 1));
+
     const unsigned char buffer[] = {0};
     std::unique_ptr<SeekableInputStream> result = createDecompressor(
         CompressionKind_LZO, std::make_unique<SeekableArrayInputStream>(buffer, 0), 32768,
@@ -387,34 +503,39 @@ namespace orc {
         ParseError);
   }
 
-  TEST_F(TestDecompression, testLzoLong) {
-    // set up a framed lzo buffer with 100,000 'a'
-    unsigned char buffer[482];
-    memset(buffer, 0, ARRAY_SIZE(buffer));
+  static std::vector<unsigned char> lzoLongBlock() {
+    // Set up a framed LZO buffer with 100,000 'a' bytes.
+    std::vector<unsigned char> buffer(482);
     // header
     buffer[0] = 190;
     buffer[1] = 3;
 
     // lzo data
     buffer[3] = 2;
-    memset(buffer + 4, 97, 5);
+    memset(buffer.data() + 4, 97, 5);
     buffer[9] = 32;
     buffer[202] = 134;
     buffer[203] = 16;
     buffer[206] = 3;
-    memset(buffer + 207, 97, 21);
+    memset(buffer.data() + 207, 97, 21);
     buffer[228] = 32;
     buffer[421] = 138;
     buffer[425] = 3;
-    memset(buffer + 426, 97, 21);
+    memset(buffer.data() + 426, 97, 21);
     buffer[447] = 32;
     buffer[454] = 112;
     buffer[458] = 2;
-    memset(buffer + 459, 97, 20);
+    memset(buffer.data() + 459, 97, 20);
     buffer[479] = 17;
-    std::unique_ptr<SeekableInputStream> result = createDecompressor(
-        CompressionKind_LZO, std::make_unique<SeekableArrayInputStream>(buffer, ARRAY_SIZE(buffer)),
-        128 * 1024, *getDefaultPool(), getDefaultReaderMetrics());
+    return buffer;
+  }
+
+  TEST_F(TestDecompression, testLzoLong) {
+    const auto buffer = lzoLongBlock();
+    std::unique_ptr<SeekableInputStream> result =
+        createDecompressor(CompressionKind_LZO,
+                           std::make_unique<SeekableArrayInputStream>(buffer.data(), buffer.size()),
+                           128 * 1024, *getDefaultPool(), getDefaultReaderMetrics());
     const void* ptr;
     int length;
     ASSERT_EQ(true, result->Next(&ptr, &length));
@@ -423,6 +544,61 @@ namespace orc {
       ASSERT_EQ('a', static_cast<const char*>(ptr)[i]);
     }
     ASSERT_TRUE(!result->Next(&ptr, &length));
+  }
+
+  static void expectInvalidLzoBlock(const std::vector<unsigned char>& bytes,
+                                    size_t blockSize = 128 * 1024) {
+    auto stream = createDecompressor(
+        CompressionKind_LZO, std::make_unique<SeekableArrayInputStream>(bytes.data(), bytes.size()),
+        blockSize, *getDefaultPool(), getDefaultReaderMetrics());
+    const void* data = nullptr;
+    int length = -1;
+    EXPECT_THROW(static_cast<void>(stream->Next(&data, &length)), ParseError);
+    EXPECT_EQ(nullptr, data);
+    EXPECT_EQ(-1, length);
+  }
+
+  TEST_F(TestDecompression, testLzoOpcode11InvalidInput) {
+    const auto history = lzoHistory(16385);
+    {
+      SCOPED_TRACE("missing end marker");
+      auto payload = lzoM4WithLiterals(history);
+      payload.resize(payload.size() - 3);
+      expectInvalidLzoBlock(frameLzoBlock(payload));
+    }
+    {
+      SCOPED_TRACE("zero distance field with trailing literals");
+      expectInvalidLzoBlock(frameLzoBlock({0x11, 0x01, 0x00}));
+    }
+    {
+      SCOPED_TRACE("ordinary match at the start of the first substream");
+      expectInvalidLzoBlock(frameLzoBlock({0x11, 0x04, 0x00, 0x11, 0x00, 0x00}));
+    }
+    {
+      SCOPED_TRACE("ordinary match at the start of the next substream");
+      auto payload = lzoInitialLiterals(history);
+      payload.insert(payload.end(), {0x11, 0x00, 0x00, 0x11, 0x04, 0x00, 0x11, 0x00, 0x00});
+      expectInvalidLzoBlock(frameLzoBlock(payload));
+    }
+    {
+      SCOPED_TRACE("distance exceeds history by one byte");
+      auto payload = lzoInitialLiterals(history.substr(1));
+      payload.insert(payload.end(), {0x11, 0x04, 0x00, 0x11, 0x00, 0x00});
+      expectInvalidLzoBlock(frameLzoBlock(payload));
+    }
+    {
+      SCOPED_TRACE("output capacity is one byte short");
+      expectInvalidLzoBlock(lzoLongBlock(), 99999);
+    }
+    {
+      SCOPED_TRACE("output capacity is one byte short at the end of a match");
+      const auto bytes = lzoLongBlock();
+      std::vector<unsigned char> payload(bytes.begin() + 3, bytes.begin() + 457);
+      // Extend the final match by 20 bytes in place of the final 20 literals.
+      payload[454 - 3] += 20;
+      payload.insert(payload.end(), {0x11, 0x00, 0x00});
+      expectInvalidLzoBlock(frameLzoBlock(payload), 99999);
+    }
   }
 
   TEST_F(TestDecompression, testLzoLongDistanceMatch) {
