@@ -320,7 +320,7 @@ else ()
       endif()
 
       if(BUILD_POSITION_INDEPENDENT_LIB)
-        set_target_properties(snappy POSITION_INDEPENDENT_CODE ON)
+        set_target_properties(snappy PROPERTIES POSITION_INDEPENDENT_CODE ON)
       endif()
 
       if(INSTALL_VENDORED_LIBS)
@@ -406,7 +406,7 @@ else ()
       endif()
 
       if(BUILD_POSITION_INDEPENDENT_LIB)
-        set_target_properties(zlibstatic POSITION_INDEPENDENT_CODE ON)
+        set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
       endif()
 
       if(INSTALL_VENDORED_LIBS)
@@ -495,7 +495,7 @@ else ()
       endif()
       
       if(BUILD_POSITION_INDEPENDENT_LIB)
-        set_target_properties(libzstd_static POSITION_INDEPENDENT_CODE ON)
+        set_target_properties(libzstd_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
       endif()
 
       if(INSTALL_VENDORED_LIBS)
@@ -575,7 +575,7 @@ else ()
       endif()
 
       if(BUILD_POSITION_INDEPENDENT_LIB)
-        set_target_properties(lz4_static POSITION_INDEPENDENT_CODE ON)
+        set_target_properties(lz4_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
       endif()
 
       if(INSTALL_VENDORED_LIBS)
