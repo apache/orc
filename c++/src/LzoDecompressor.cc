@@ -147,7 +147,9 @@ namespace orc {
             }
             literalLength = command & 3;
           }
-        } else if (firstCommand && command != 0x11) {
+        } else if (firstCommand && command == 0x10) {
+          throw MalformedInputException(input - inputAddress - 1);
+        } else if (firstCommand && command > 0x11) {
           // first command has special handling when high nibble is set
           matchLength = 0;
           matchOffset = 0;
@@ -336,7 +338,8 @@ namespace orc {
             input -= (output - literalOutputLimit);
             output = literalOutputLimit;
           } else {
-            if (literalLength > inputLimit - input || literalLength > outputLimit - output) {
+            if (literalLength > static_cast<uint64_t>(inputLimit - input) ||
+                literalLength > static_cast<uint64_t>(outputLimit - output)) {
               throw MalformedInputException(input - inputAddress);
             }
             // slow, precise copy
