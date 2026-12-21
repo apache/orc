@@ -53,6 +53,55 @@ namespace orc {
     EXPECT_EQ("unknown - 99", compressionKindToString(static_cast<CompressionKind>(99)));
   }
 
+  TEST(TestReader, testLzoFooters) {
+    const auto checkFooter = [](const std::string& file) {
+      auto reader = orc::createReader(std::make_unique<MemoryInputStream>(file.data(), file.size()),
+                                      ReaderOptions{});
+      EXPECT_EQ(CompressionKind_LZO, reader->getCompression());
+      EXPECT_EQ("struct<x:bigint>", reader->getType().toString());
+      EXPECT_EQ(0u, reader->getNumberOfRows());
+      auto rowReader = reader->createRowReader();
+      auto batch = rowReader->createRowBatch(1);
+      EXPECT_FALSE(rowReader->next(*batch));
+      EXPECT_EQ(0u, batch->numElements);
+    };
+
+    // Complete zero-row ORC files from apache/orc#2744.
+    {
+      SCOPED_TRACE("lzo_two_byte_match.orc");
+      EXPECT_NO_THROW({
+        const char shortMatch[] =
+            "ORC\x3e\x00\x00\x14\xfa\x01\x02\x00\x00\x00\x02\x08\x03\x10\x00"
+            "\x22\x08\x08\x0c\x12\x01\x01\x1a\x01\x78\x22\x02\x08\x04\x30\x00"
+            "\x11\x00\x00\x08\x22\x10\x03\x18\x80\x80\x10\x22\x02\x00\x0c\x28"
+            "\x00\x30\x06\x82\xf4\x03\x03"
+            "ORC\x17";
+        const std::string file(shortMatch, sizeof(shortMatch) - 1);
+        ASSERT_EQ(61u, file.size());
+        checkFooter(file);
+      });
+    }
+    {
+      SCOPED_TRACE("lzo_0x11_match.orc");
+      EXPECT_NO_THROW({
+        const char prefix[] = "ORC\x1c\x9d\x00";
+        const char literalPrefix[] = "\x5e\xfa\x01\xa0\x9c\x01";
+        const char suffix[] =
+            "\x11\x04\x00\x00\x02\x08\x03\x10\x00\x22\x08\x08\x0c\x12\x01\x01"
+            "\x1a\x01\x78\x22\x02\x08\x04\x30\x00\x11\x00\x00\x08\x91\x9d\x01"
+            "\x10\x03\x18\x80\x80\x10\x22\x02\x00\x0c\x28\x00\x30\x06\x82\xf4\x03\x03"
+            "ORC\x19";
+        std::string file(prefix, sizeof(prefix) - 1);
+        file.append(79, '\0');
+        file.append(literalPrefix, sizeof(literalPrefix) - 1);
+        file.append(19997, 'a');
+        file.append(suffix, sizeof(suffix) - 1);
+        ASSERT_EQ(20142u, file.size());
+        checkFooter(file);
+      });
+    }
+  }
+
   TEST(TestRowReader, computeBatchSize) {
     uint64_t rowIndexStride = 100;
     uint64_t rowsInCurrentStripe = 100 * 8 + 50;
