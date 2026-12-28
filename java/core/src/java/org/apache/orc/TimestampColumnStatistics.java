@@ -27,12 +27,16 @@ import java.sql.Timestamp;
 public interface TimestampColumnStatistics extends ColumnStatistics {
   /**
    * Get the minimum value for the column.
+   * If the minimum of a TIMESTAMP column is in an hour that the default timezone repeats, this is
+   * its first occurrence, and the written value can be the second one.
    * @return minimum value
    */
   Timestamp getMinimum();
 
   /**
    * Get the maximum value for the column.
+   * If the maximum of a TIMESTAMP column is in an hour that the default timezone repeats, this is
+   * its second occurrence, and the written value can be the first one.
    * @return maximum value
    */
   Timestamp getMaximum();

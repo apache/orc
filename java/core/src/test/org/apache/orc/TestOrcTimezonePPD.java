@@ -44,6 +44,7 @@ import java.io.File;
 import java.sql.Timestamp;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -186,6 +187,80 @@ public class TestOrcTimezonePPD implements TestConf {
         ("c", PredicateLeaf.Type.TIMESTAMP, Timestamp.valueOf("2007-08-02 00:00:00.0"),
           Timestamp.valueOf("2007-08-02 03:00:00.0")).build().getLeaves().get(0),
       null));
+  }
+
+  private static Stream<Arguments> clockChanges() {
+    return Stream.of(
+        /* The hour from 01:00 to 02:00 is repeated */
+        Arguments.of("America/Los_Angeles", "2020-11-01T07:59:59Z"),
+        Arguments.of("America/Los_Angeles", "2020-11-01T08:00:00Z"),
+        Arguments.of("America/Los_Angeles", "2020-11-01T08:30:00Z"),
+        Arguments.of("America/Los_Angeles", "2020-11-01T09:30:00Z"),
+        Arguments.of("America/Los_Angeles", "2020-11-01T10:00:00Z"),
+        Arguments.of("Europe/Berlin", "2024-10-27T00:30:00Z"),
+        Arguments.of("Europe/Berlin", "2024-10-27T01:30:00Z"),
+        /* The clock moves by 30 minutes */
+        Arguments.of("Australia/Lord_Howe", "2024-04-06T14:45:00Z"),
+        Arguments.of("Australia/Lord_Howe", "2024-04-06T15:15:00Z"),
+        /* The hour from 02:00 to 03:00 is skipped */
+        Arguments.of("America/Los_Angeles", "2020-03-08T09:59:59Z"),
+        Arguments.of("America/Los_Angeles", "2020-03-08T10:00:00Z"),
+        /* TimeZone uses a different offset before 1900 */
+        Arguments.of("Europe/Madrid", "1900-01-01T00:14:44Z"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("clockChanges")
+  public void testTimestampPPDAroundClockChange(String timeZone, String instant) throws Exception {
+    TimeZone.setDefault(TimeZone.getTimeZone(timeZone));
+    TypeDescription schema =
+        TypeDescription.createStruct().addField("ts", TypeDescription.createTimestamp());
+    Timestamp value = Timestamp.from(Instant.parse(instant));
+    try (Writer writer = OrcFile.createWriter(testFilePath,
+        OrcFile.writerOptions(conf).setSchema(schema))) {
+      VectorizedRowBatch batch = schema.createRowBatch();
+      ((TimestampColumnVector) batch.cols[0]).set(batch.size++, value);
+      writer.addRowBatch(batch);
+    }
+
+    Timestamp hourBefore = new Timestamp(value.getTime() - 3_600_000);
+    Timestamp hourAfter = new Timestamp(value.getTime() + 3_600_000);
+    PredicateLeaf.Type type = PredicateLeaf.Type.TIMESTAMP;
+    try (Reader reader = OrcFile.createReader(testFilePath,
+        OrcFile.readerOptions(conf).filesystem(fs))) {
+      TimestampColumnStatistics stats = (TimestampColumnStatistics) reader.getStatistics()[1];
+      assertEquals(value.toString(), stats.getMinimum().toString());
+      assertEquals(value.toString(), stats.getMaximum().toString());
+
+      assertEquals(1, countRows(reader,
+          SearchArgumentFactory.newBuilder().equals("ts", type, value)));
+      assertEquals(1, countRows(reader,
+          SearchArgumentFactory.newBuilder().lessThanEquals("ts", type, value)));
+      assertEquals(1, countRows(reader,
+          SearchArgumentFactory.newBuilder().startNot().lessThan("ts", type, value).end()));
+      // The other occurrence of a repeated hour is a different value
+      assertEquals(1, countRows(reader,
+          SearchArgumentFactory.newBuilder().startNot().equals("ts", type, hourBefore).end()));
+      assertEquals(1, countRows(reader,
+          SearchArgumentFactory.newBuilder().startNot().equals("ts", type, hourAfter).end()));
+      // Row groups without a match are still skipped
+      assertEquals(0, countRows(reader, SearchArgumentFactory.newBuilder()
+          .lessThan("ts", type, new Timestamp(value.getTime() - 7_200_000))));
+      assertEquals(0, countRows(reader, SearchArgumentFactory.newBuilder()
+          .startNot().lessThan("ts", type, new Timestamp(value.getTime() + 7_200_000)).end()));
+    }
+  }
+
+  private static long countRows(Reader reader, SearchArgument.Builder sarg) throws Exception {
+    long result = 0;
+    try (RecordReader rows = reader.rows(
+        reader.options().searchArgument(sarg.build(), new String[]{"ts"}))) {
+      VectorizedRowBatch batch = reader.getSchema().createRowBatch();
+      while (rows.nextBatch(batch)) {
+        result += batch.size;
+      }
+    }
+    return result;
   }
 
   static OrcProto.ColumnEncoding buildEncoding() {

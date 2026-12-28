@@ -1620,6 +1620,7 @@ public class ColumnStatisticsImpl implements ColumnStatistics {
       implements TimestampColumnStatistics {
     private static final int DEFAULT_MIN_NANOS = 000_000;
     private static final int DEFAULT_MAX_NANOS = 999_999;
+    private static final long MILLIS_PER_DAY = 24 * 60 * 60 * 1000L;
 
     private long minimum = Long.MAX_VALUE;
     private long maximum = Long.MIN_VALUE;
@@ -1628,6 +1629,29 @@ public class ColumnStatisticsImpl implements ColumnStatistics {
     private int maxNanos = DEFAULT_MAX_NANOS;
 
     TimestampStatisticsImpl() {
+    }
+
+    /**
+     * Convert a bound from the wall clock time in the default timezone to an instant.
+     * When the clock moves back, a wall clock time belongs to two instants, and when it moves
+     * forward, to none. The statistics do not tell which instant was written, so return
+     * the one that keeps the values that were written in this timezone within the bounds.
+     * @param time the wall clock time in milliseconds
+     * @param isMinimum true for the earliest instant, and false for the latest one
+     * @return the instant in milliseconds
+     */
+    private static long convertBoundFromUtc(long time, boolean isMinimum) {
+      TimeZone local = TimeZone.getDefault();
+      int offsetBefore = local.getOffset(time - MILLIS_PER_DAY);
+      int offsetAfter = local.getOffset(time + MILLIS_PER_DAY);
+      long before = time - offsetBefore;
+      long after = time - offsetAfter;
+      boolean isBeforeValid = local.getOffset(before) == offsetBefore;
+      boolean isAfterValid = local.getOffset(after) == offsetAfter;
+      if (isBeforeValid != isAfterValid) {
+        return isBeforeValid ? before : after;
+      }
+      return isMinimum ? Math.min(before, after) : Math.max(before, after);
     }
 
     TimestampStatisticsImpl(OrcProto.ColumnStatistics stats,
@@ -1764,8 +1788,7 @@ public class ColumnStatisticsImpl implements ColumnStatistics {
       if (minimum > maximum) {
         return null;
       } else {
-        Timestamp ts = new Timestamp(SerializationUtils.
-            convertFromUtc(TimeZone.getDefault(), minimum));
+        Timestamp ts = new Timestamp(convertBoundFromUtc(minimum, true));
         ts.setNanos(ts.getNanos() + minNanos);
         return ts;
       }
@@ -1776,8 +1799,7 @@ public class ColumnStatisticsImpl implements ColumnStatistics {
       if (minimum > maximum) {
         return null;
       } else {
-        Timestamp ts = new Timestamp(SerializationUtils.convertFromUtc(
-            TimeZone.getDefault(), maximum));
+        Timestamp ts = new Timestamp(convertBoundFromUtc(maximum, false));
         ts.setNanos(ts.getNanos() + maxNanos);
         return ts;
       }
