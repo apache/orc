@@ -33,6 +33,7 @@ import org.apache.orc.util.BloomFilter;
 import org.apache.orc.util.BloomFilterIO;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -248,6 +249,32 @@ public class TestOrcTimezonePPD implements TestConf {
           .lessThan("ts", type, new Timestamp(value.getTime() - 7_200_000))));
       assertEquals(0, countRows(reader, SearchArgumentFactory.newBuilder()
           .startNot().lessThan("ts", type, new Timestamp(value.getTime() + 7_200_000)).end()));
+    }
+  }
+
+  @Test
+  public void testTimestampPPDWithTwoRowsAroundClockChange() throws Exception {
+    TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"));
+    TypeDescription schema =
+        TypeDescription.createStruct().addField("ts", TypeDescription.createTimestamp());
+    // The clock shows 01:45, then moves back from 02:00 to 01:00 and shows 01:15
+    Timestamp first = Timestamp.from(Instant.parse("2020-11-01T08:45:00Z"));
+    Timestamp second = Timestamp.from(Instant.parse("2020-11-01T09:15:00Z"));
+    try (Writer writer = OrcFile.createWriter(testFilePath,
+        OrcFile.writerOptions(conf).setSchema(schema))) {
+      VectorizedRowBatch batch = schema.createRowBatch();
+      ((TimestampColumnVector) batch.cols[0]).set(batch.size++, first);
+      ((TimestampColumnVector) batch.cols[0]).set(batch.size++, second);
+      writer.addRowBatch(batch);
+    }
+
+    try (Reader reader = OrcFile.createReader(testFilePath,
+        OrcFile.readerOptions(conf).filesystem(fs))) {
+      for (Timestamp value : new Timestamp[]{first, second}) {
+        // The row group has both rows
+        assertEquals(2, countRows(reader, SearchArgumentFactory.newBuilder()
+            .equals("ts", PredicateLeaf.Type.TIMESTAMP, value)));
+      }
     }
   }
 
