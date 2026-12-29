@@ -48,6 +48,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
 import java.util.TimeZone;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -530,6 +531,26 @@ public class TestColumnStatistics implements TestConf {
     assertEquals("2000-10-29 03:30:00.0",
         ((TimestampColumnStatistics) stats3).getMaximum().toString());
     TimeZone.setDefault(original);
+  }
+
+  @Test
+  public void testTimestampBoundsAroundClockChange() {
+    TimeZone original = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"));
+    try {
+      TimestampColumnStatistics stats = (TimestampColumnStatistics)
+          ColumnStatisticsImpl.create(TypeDescription.createTimestamp());
+      // The clock shows 01:45, then moves back from 02:00 to 01:00 and shows 01:15
+      Timestamp first = Timestamp.from(Instant.parse("2020-11-01T08:45:00Z"));
+      Timestamp second = Timestamp.from(Instant.parse("2020-11-01T09:15:00Z"));
+      ((ColumnStatisticsImpl) stats).updateTimestamp(first);
+      ((ColumnStatisticsImpl) stats).updateTimestamp(second);
+      assertEquals(Instant.parse("2020-11-01T08:15:00Z"), stats.getMinimum().toInstant());
+      assertEquals(Instant.parse("2020-11-01T09:45:00Z"),
+          stats.getMaximum().toInstant());
+    } finally {
+      TimeZone.setDefault(original);
+    }
   }
 
   @Test
