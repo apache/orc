@@ -33,11 +33,16 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.util.TimeZone;
+import java.util.zip.GZIPOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -65,6 +70,23 @@ public class TestConvert implements TestConf {
   @AfterAll
   public static void resetDefaultTimeZone() {
     TimeZone.setDefault(DEFAULT_TIME_ZONE);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"jsonl", "ndjson", "jsonl.gz", "ndjson.gz"})
+  public void testConvertJsonLines(String extension) throws IOException, ParseException {
+    Path input = new Path(workDir, "test-convert-json-lines." + extension);
+    try (FSDataOutputStream file = fs.create(input, true);
+         OutputStream output = extension.endsWith(".gz") ? new GZIPOutputStream(file) : file) {
+      output.write("{\"id\":1}\n{\"id\":2}\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    ConvertTool.main(conf, new String[]{"--schema", "struct<id:int>", "-o",
+        testFilePath.toString(), input.toString()});
+
+    try (Reader reader = OrcFile.createReader(testFilePath, OrcFile.readerOptions(conf))) {
+      assertEquals(2, reader.getNumberOfRows());
+    }
   }
 
   @Test
